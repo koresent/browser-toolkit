@@ -164,13 +164,23 @@ class ZenProfileContext:
         if weave_dir.exists():
             shutil.rmtree(weave_dir, ignore_errors=True)
 
+        # Strip origin DOM Cache API directories in the temporary clone so a build_id or
+        # caches.sqlite schema mismatch between Zen and Playwright Firefox does not make
+        # QuotaManager wipe the entire origin directory (including ls/, idb/, and fs/).
+        storage_default = profile_dir / "storage" / "default"
+        if storage_default.exists():
+            for origin_dir in storage_default.iterdir():
+                if not origin_dir.is_dir():
+                    continue
+                origin_cache = origin_dir / "cache"
+                if origin_cache.exists():
+                    shutil.rmtree(origin_cache, ignore_errors=True)
+
         # Strip Stylus storage in the temporary clone so candidate CSS can be tested without conflicts.
-        if self.clean_styles:
-            storage_default = profile_dir / "storage" / "default"
-            if storage_default.exists():
-                for db_file in storage_default.glob("moz-extension+++*/idb/*shtsyil.sqlite"):
-                    ext_storage = db_file.parent.parent
-                    shutil.rmtree(ext_storage, ignore_errors=True)
+        if self.clean_styles and storage_default.exists():
+            for db_file in storage_default.glob("moz-extension+++*/idb/*shtsyil.sqlite"):
+                ext_storage = db_file.parent.parent
+                shutil.rmtree(ext_storage, ignore_errors=True)
 
         # Inject preferences to disable crash popups, default browser checks, sync, webdriver flags, etc.
         user_js = profile_dir / "user.js"

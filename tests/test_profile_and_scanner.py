@@ -75,6 +75,25 @@ class TestProfileAndScanner(unittest.TestCase):
                 self.assertIn(str(clone), pkcs_content)
                 self.assertNotIn(str(src), pkcs_content)
 
+    def test_zen_profile_strips_origin_cache_preserves_ls_and_idb(self):
+        with tempfile.TemporaryDirectory() as src_dir:
+            src = Path(src_dir)
+            (src / "prefs.js").write_text("", encoding="utf-8")
+            origin = src / "storage" / "default" / "https+++example.org"
+            (origin / "cache").mkdir(parents=True)
+            (origin / "cache" / "caches.sqlite").write_text("cache", encoding="utf-8")
+            (origin / "ls").mkdir(parents=True)
+            (origin / "ls" / "data.sqlite").write_text("ls-data", encoding="utf-8")
+            (origin / "idb").mkdir(parents=True)
+            (origin / "idb" / "app.sqlite").write_text("idb-data", encoding="utf-8")
+
+            with ZenProfileContext(str(src), use_profile=True) as clone:
+                self.assertIsNotNone(clone)
+                cloned_origin = clone / "storage" / "default" / "https+++example.org"
+                self.assertFalse((cloned_origin / "cache").exists())
+                self.assertTrue((cloned_origin / "ls" / "data.sqlite").exists())
+                self.assertTrue((cloned_origin / "idb" / "app.sqlite").exists())
+
     def test_scan_directory(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
