@@ -6,6 +6,7 @@ from the user's Zen profile storage databases.
 
 import fcntl
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -71,6 +72,19 @@ def encode_idb_number(val: float | int) -> bytes:
         int_val = (-struct.unpack(">q", struct.pack(">Q", int_val))[0]) & 0xFFFFFFFFFFFFFFFF
     number_bytes = struct.pack(">Q", int_val).rstrip(b"\x00")
     return b"\x10" + number_bytes
+
+
+def decode_idb_number(b: bytes) -> Optional[float]:
+    """Decodes a numeric Firefox IndexedDB key back to a float."""
+    if not b or b[0] != 0x10 or len(b) > 9:
+        return None
+    raw = b[1:].ljust(8, b"\x00")
+    int_val = struct.unpack(">Q", raw)[0]
+    if int_val & 0x8000000000000000:
+        int_val &= 0x7FFFFFFFFFFFFFFF
+    else:
+        int_val = (-int_val) & 0xFFFFFFFFFFFFFFFF
+    return struct.unpack(">d", struct.pack(">Q", int_val))[0]
 
 
 def encode_idb_string(s: str) -> bytes:
@@ -706,6 +720,7 @@ class ExtensionManager:
         source_code = p.read_text(encoding="utf-8", errors="replace")
 
         conn = self._connect(db_path)
+        profile_in_use = self._is_profile_in_use()
         try:
             if existing:
                 style_id = existing.id
@@ -745,12 +760,23 @@ class ExtensionManager:
                 conn.execute("UPDATE object_data SET data = ? WHERE key = ?", (new_data, key))
                 conn.commit()
                 self._invalidate_stylus_cache(db_path)
-                return {"id": style_id, "name": name, "action": "updated", "enabled": enabled}
+                result: Dict[str, Any] = {"id": style_id, "name": name, "action": "updated", "enabled": enabled}
+                if profile_in_use:
+                    result["warning"] = (
+                        "Browser profile appears to be in use; close Zen Browser to avoid IndexedDB desync."
+                    )
+                return result
             else:
                 row = conn.execute("SELECT auto_increment FROM object_store WHERE id = 1").fetchone()
                 auto_inc = row[0] if row else 1
-                new_id = auto_inc
-                conn.execute("UPDATE object_store SET auto_increment = ? WHERE id = 1", (auto_inc + 1,))
+                max_existing_id = 0
+                for (raw_key,) in conn.execute("SELECT key FROM object_data WHERE object_store_id = 1"):
+                    decoded = decode_idb_number(raw_key)
+                    if decoded is not None and decoded > max_existing_id:
+                        max_existing_id = int(decoded)
+                # Keep auto_increment ahead of existing keys to prevent ConstraintError on next browser insert.
+                new_id = max(auto_inc, max_existing_id + 1)
+                conn.execute("UPDATE object_store SET auto_increment = ? WHERE id = 1", (new_id + 1,))
 
                 key = encode_idb_number(new_id)
                 new_record = {
@@ -786,9 +812,34 @@ class ExtensionManager:
                 )
                 conn.commit()
                 self._invalidate_stylus_cache(db_path)
-                return {"id": new_id, "name": name, "action": "created", "enabled": enabled}
+                result = {"id": new_id, "name": name, "action": "created", "enabled": enabled}
+                if profile_in_use:
+                    result["warning"] = (
+                        "Browser profile appears to be in use; direct SQLite writes can desync IndexedDB auto_increment."
+                    )
+                return result
         finally:
             conn.close()
+
+    def _is_profile_in_use(self) -> bool:
+        """Checks whether Firefox/Zen holds an active PID lock symlink in profile_dir."""
+        lock_link = self.profile_dir / "lock"
+        if not lock_link.is_symlink():
+            return False
+        try:
+            target = os.readlink(lock_link)
+        except OSError:
+            return False
+        match = re.search(r":\+(\d+)$", target)
+        if not match:
+            return False
+        try:
+            os.kill(int(match.group(1)), 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
 
     def find_script(self, target: str | int) -> Optional[ViolentmonkeyScript]:
         """Finds an installed script by numeric ID, exact name, or partial name."""

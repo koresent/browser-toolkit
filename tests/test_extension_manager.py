@@ -1,9 +1,10 @@
 import shutil
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
-from browser_toolkit.extension_manager import ExtensionManager
+from browser_toolkit.extension_manager import ExtensionManager, decode_idb_number, encode_idb_number
 
 
 class TestExtensionManager(unittest.TestCase):
@@ -124,6 +125,41 @@ class TestExtensionManager(unittest.TestCase):
             # Delete style
             self.assertTrue(tmp_mgr.delete_style(res["id"]))
             self.assertIsNone(tmp_mgr.find_style("Unit Test Gruvbox"))
+
+    def test_stylus_install_recovers_stale_auto_increment(self):
+        """Verifies install_or_update_style advances past existing keys when auto_increment is stale."""
+        for value in (1, 6, 122, 123, 4974):
+            self.assertEqual(decode_idb_number(encode_idb_number(value)), float(value))
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            shutil.copy2(self.mgr.profile_dir / "prefs.js", tmp / "prefs.js")
+            shutil.copytree(self.mgr.profile_dir / "storage", tmp / "storage")
+
+            tmp_mgr = ExtensionManager(profile_path=tmp)
+            db_path = tmp_mgr.get_stylus_db_path()
+            styles = tmp_mgr.list_styles()
+            max_id = max(s.id for s in styles)
+
+            conn = sqlite3.connect(db_path)
+            conn.execute("UPDATE object_store SET auto_increment = ? WHERE id = 1", (max_id,))
+            conn.commit()
+            conn.close()
+
+            test_css = tmp / "stale_ai.user.css"
+            test_css.write_text(
+                "/* ==UserStyle==\n@name Stale AI Recovery Test\n@version 1.0.0\n==/UserStyle== */\n"
+                "@-moz-document domain(\"stale.test\") { body { color: #ebdbb2; } }",
+                encoding="utf-8",
+            )
+            res = tmp_mgr.install_or_update_style(test_css, enabled=True)
+            self.assertEqual(res["action"], "created")
+            self.assertEqual(res["id"], max_id + 1)
+
+            conn = sqlite3.connect(db_path)
+            new_ai = conn.execute("SELECT auto_increment FROM object_store WHERE id = 1").fetchone()[0]
+            conn.close()
+            self.assertEqual(new_ai, max_id + 2)
 
     def test_violentmonkey_mutations(self):
         """Tests enabling, disabling, installing, updating, and deleting Violentmonkey scripts on isolated copy."""
