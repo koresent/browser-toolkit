@@ -197,6 +197,11 @@ Adhere to the following golden rules when reverse-engineering and styling web ap
   ```
 * **NEVER** use the bare un-named `default` session across parallel agent workflows. Always scope your session by task name (`--name tg-k`, `--name gh-dark`, etc.).
 
+### Anti-Pattern 4: Permanently Installing UserStyles or UserScripts into the Live Browser Profile
+* **DO NOT** run `btk ext install-style`, `btk ext install-script`, or direct IndexedDB writes to permanently install or update `.user.css` / `.user.js` files in the user's live Zen Browser profile unless explicitly requested.
+* The user installs and updates permanent styles and scripts manually from GitHub; direct SQLite writes while the browser is running can also desynchronize extension IndexedDB state (such as `auto_increment`).
+* For testing and verification, always use temporary injection (`session inject-css`, `session inject-script`, `test-rule`, `audit`, `check-theme`, or isolated profile copies).
+
 ---
 
 ## 5. Extensibility Protocol for AI Agents
