@@ -1,9 +1,30 @@
+import json
+import sqlite3
+import struct
 import tempfile
 import unittest
 from pathlib import Path
 
 from browser_toolkit.profile import ZenProfileContext, find_zen_profile
 from browser_toolkit.scanner import scan_directory
+
+
+def _encode_mozlz4_literals(payload: bytes) -> bytes:
+    """Encodes bytes as a valid literal-only mozLz40 block for tests."""
+    out = bytearray(b"mozLz40\x00")
+    out.extend(struct.pack("<I", len(payload)))
+    length = len(payload)
+    if length < 15:
+        out.append(length << 4)
+    else:
+        out.append(0xF0)
+        rem = length - 15
+        while rem >= 255:
+            out.append(255)
+            rem -= 255
+        out.append(rem)
+    out.extend(payload)
+    return bytes(out)
 
 
 class TestProfileAndScanner(unittest.TestCase):
@@ -93,6 +114,85 @@ class TestProfileAndScanner(unittest.TestCase):
                 self.assertFalse((cloned_origin / "cache").exists())
                 self.assertTrue((cloned_origin / "ls" / "data.sqlite").exists())
                 self.assertTrue((cloned_origin / "idb" / "app.sqlite").exists())
+
+    def test_zen_profile_imports_session_cookies_before_stripping_sessionstore(self):
+        with tempfile.TemporaryDirectory() as src_dir:
+            src = Path(src_dir)
+            (src / "prefs.js").write_text("", encoding="utf-8")
+
+            conn = sqlite3.connect(str(src / "cookies.sqlite"))
+            conn.execute(
+                """
+                CREATE TABLE moz_cookies (
+                    id INTEGER PRIMARY KEY,
+                    originAttributes TEXT NOT NULL DEFAULT '',
+                    name TEXT,
+                    value TEXT,
+                    host TEXT,
+                    path TEXT,
+                    expiry INTEGER,
+                    lastAccessed INTEGER,
+                    creationTime INTEGER,
+                    isSecure INTEGER,
+                    isHttpOnly INTEGER,
+                    inBrowserElement INTEGER DEFAULT 0,
+                    sameSite INTEGER DEFAULT 0,
+                    schemeMap INTEGER DEFAULT 0,
+                    isPartitionedAttributeSet INTEGER DEFAULT 0,
+                    updateTime INTEGER,
+                    CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes)
+                )
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            backups = src / "sessionstore-backups"
+            backups.mkdir()
+            session_payload = {
+                "cookies": [
+                    {
+                        "host": "gitops.example.test",
+                        "name": "argocd.token",
+                        "value": "tok-123",
+                        "path": "/",
+                        "secure": True,
+                        "httponly": True,
+                        "sameSite": 1,
+                        "schemeMap": 2,
+                        "originAttributes": {
+                            "firstPartyDomain": "",
+                            "geckoViewSessionContextId": "",
+                            "partitionKey": "",
+                            "privateBrowsingId": 0,
+                            "userContextId": 0,
+                        },
+                    },
+                    {
+                        "host": "private.example.test",
+                        "name": "secret",
+                        "value": "must-not-import",
+                        "path": "/",
+                        "originAttributes": {"privateBrowsingId": 1, "userContextId": 0},
+                    },
+                ]
+            }
+            (backups / "recovery.jsonlz4").write_bytes(
+                _encode_mozlz4_literals(json.dumps(session_payload).encode("utf-8"))
+            )
+
+            with ZenProfileContext(str(src), use_profile=True) as clone:
+                self.assertIsNotNone(clone)
+                self.assertFalse((clone / "sessionstore-backups").exists())
+                cloned_conn = sqlite3.connect(str(clone / "cookies.sqlite"))
+                rows = cloned_conn.execute(
+                    "SELECT host, name, value, isSecure, isHttpOnly, sameSite, schemeMap, originAttributes FROM moz_cookies"
+                ).fetchall()
+                cloned_conn.close()
+                self.assertEqual(
+                    rows,
+                    [("gitops.example.test", "argocd.token", "tok-123", 1, 1, 1, 2, "")],
+                )
 
     def test_scan_directory(self):
         with tempfile.TemporaryDirectory() as tmp_dir:

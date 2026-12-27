@@ -1,12 +1,182 @@
 import configparser
+import json
 import os
 import shutil
+import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
+
+
+def _decompress_mozlz4(data: bytes) -> bytes:
+    """Decompresses a Firefox mozLz40 block payload using stdlib only."""
+    if len(data) < 12 or data[:8] != b"mozLz40\x00":
+        raise ValueError("Invalid mozLz4 header")
+    expected_len = struct.unpack("<I", data[8:12])[0]
+    src = memoryview(data[12:])
+    out = bytearray()
+    i = 0
+    n = len(src)
+    while i < n:
+        token = src[i]
+        i += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while i < n:
+                b = src[i]
+                i += 1
+                lit_len += b
+                if b != 255:
+                    break
+        if i + lit_len > n:
+            raise ValueError("Truncated mozLz4 literal")
+        out.extend(src[i : i + lit_len])
+        i += lit_len
+        if i >= n:
+            break
+        if i + 2 > n:
+            raise ValueError("Truncated mozLz4 offset")
+        offset = src[i] | (src[i + 1] << 8)
+        i += 2
+        if offset == 0 or offset > len(out):
+            raise ValueError("Invalid mozLz4 match offset")
+        match_len = (token & 0x0F) + 4
+        if match_len == 19:
+            while i < n:
+                b = src[i]
+                i += 1
+                match_len += b
+                if b != 255:
+                    break
+        start = len(out) - offset
+        if match_len <= offset:
+            out.extend(out[start : start + match_len])
+        else:
+            for j in range(match_len):
+                out.append(out[start + j])
+    if len(out) != expected_len:
+        raise ValueError(f"mozLz4 size mismatch: {len(out)} != {expected_len}")
+    return bytes(out)
+
+
+def _format_origin_attributes(attrs: object) -> Optional[str]:
+    """Formats Firefox sessionstore originAttributes into a moz_cookies suffix.
+    Returns None for private browsing cookies so they are never persisted."""
+    if not attrs:
+        return ""
+    if isinstance(attrs, str):
+        return None if "privateBrowsingId=" in attrs else attrs
+    if not isinstance(attrs, dict):
+        return ""
+    if attrs.get("privateBrowsingId", 0):
+        return None
+    parts = []
+    for key in sorted(attrs):
+        val = attrs[key]
+        if val in ("", 0, False, None):
+            continue
+        if isinstance(val, bool):
+            parts.append(f"{key}=1")
+        elif key == "partitionKey":
+            parts.append(f"{key}={quote(str(val), safe='(),:.')}")
+        else:
+            parts.append(f"{key}={quote(str(val), safe='')}")
+    return f"^{'&'.join(parts)}" if parts else ""
+
+
+def _import_session_cookies(profile_dir: Path) -> int:
+    """Copies live session cookies from sessionstore into the cloned cookies.sqlite
+    before sessionstore files are stripped, so session-only auth (e.g. Argo CD) works."""
+    cookies_db = profile_dir / "cookies.sqlite"
+    if not cookies_db.exists():
+        return 0
+
+    candidates = [
+        profile_dir / "sessionstore-backups" / "recovery.jsonlz4",
+        profile_dir / "sessionstore.jsonlz4",
+        profile_dir / "sessionstore-backups" / "recovery.baklz4",
+    ]
+    existing = [p for p in candidates if p.is_file()]
+    if not existing:
+        return 0
+
+    existing.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    cookies = None
+    for sess_file in existing:
+        try:
+            payload = json.loads(_decompress_mozlz4(sess_file.read_bytes()))
+            if isinstance(payload, dict) and isinstance(payload.get("cookies"), list):
+                cookies = payload["cookies"]
+                break
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+
+    if not cookies:
+        return 0
+
+    now_ms = int(time.time() * 1000)
+    now_us = int(time.time() * 1_000_000)
+    # Give cloned session cookies a short expiry because moz_cookies drops session-only rows on close.
+    expiry_ms = now_ms + 86_400_000
+
+    conn: Optional[sqlite3.Connection] = None
+    inserted = 0
+    try:
+        conn = sqlite3.connect(str(cookies_db))
+        cur = conn.cursor()
+        available_cols = {row[1] for row in cur.execute("PRAGMA table_info(moz_cookies)")}
+        if not {"name", "value", "host", "path", "expiry"}.issubset(available_cols):
+            return 0
+
+        for cookie in cookies:
+            if not isinstance(cookie, dict):
+                continue
+            host = cookie.get("host")
+            name = cookie.get("name")
+            if not host or not name:
+                continue
+            origin_attrs = _format_origin_attributes(cookie.get("originAttributes"))
+            if origin_attrs is None:
+                continue
+
+            row_data = {
+                "originAttributes": origin_attrs,
+                "name": str(name),
+                "value": str(cookie.get("value", "")),
+                "host": str(host),
+                "path": str(cookie.get("path", "/")),
+                "expiry": expiry_ms,
+                "lastAccessed": now_us,
+                "creationTime": now_us,
+                "isSecure": 1 if cookie.get("secure") else 0,
+                "isHttpOnly": 1 if cookie.get("httponly") else 0,
+                "inBrowserElement": 0,
+                "sameSite": int(cookie.get("sameSite", 0) or 0),
+                "schemeMap": int(cookie.get("schemeMap", 0) or 0),
+                "isPartitionedAttributeSet": 1 if "partitionKey=" in origin_attrs else 0,
+                "updateTime": now_us,
+            }
+            cols = [c for c in row_data if c in available_cols]
+            placeholders = ", ".join("?" for _ in cols)
+            col_sql = ", ".join(cols)
+            cur.execute(
+                f"INSERT OR REPLACE INTO moz_cookies ({col_sql}) VALUES ({placeholders})",
+                [row_data[c] for c in cols],
+            )
+            inserted += 1
+        conn.commit()
+    except (sqlite3.Error, OSError):
+        return 0
+    finally:
+        if conn is not None:
+            conn.close()
+    return inserted
 
 
 def find_zen_profile(custom_path: Optional[str] = None) -> Optional[Path]:
@@ -122,6 +292,9 @@ class ZenProfileContext:
                     lock_file.unlink()
                 except OSError:
                     pass
+
+        # Preserve live session-only cookies in the cloned cookies.sqlite before removing sessionstore.
+        _import_session_cookies(profile_dir)
 
         # Session tabs (to prevent opening 50 previous tabs or Zen background sessions during test)
         for sess_name in [
