@@ -17,7 +17,7 @@ from .browser_backend import safe_launch_browser, safe_launch_persistent_context
 from .inspector import inject_css_or_file, inspect_page_selector
 from .interaction import PageInteractor, execute_action_sequence
 from .js_auditor import inject_userscript
-from .navigation import safe_goto
+from .navigation import safe_goto, settle_pending_navigation
 from .parser import parse_userscript
 from .profile import ZenProfileContext
 from .search import search_dom
@@ -109,6 +109,7 @@ class SessionServer:
 
                 if initial_url:
                     safe_goto(page, initial_url)
+                    settle_pending_navigation(page, fallback_url=initial_url)
 
                 self.server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 self.server_sock.bind(str(self.socket_path))
@@ -234,6 +235,7 @@ class SessionServer:
             if not url:
                 return {"status": "error", "message": "Missing 'url' parameter"}
             safe_goto(page, url)
+            settle_pending_navigation(page, fallback_url=url)
             return {
                 "status": "ok",
                 "session_name": self.session_name,
